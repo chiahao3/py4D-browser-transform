@@ -3,6 +3,7 @@ import sys
 import types
 
 import numpy as np
+import pytest
 
 
 def _install_pyqt_stubs(monkeypatch):
@@ -498,3 +499,149 @@ def test_apply_datacube_operations_invalid_input_does_not_mutate(monkeypatch):
         raise AssertionError("Expected invalid bin factor to raise ValueError")
 
     np.testing.assert_array_equal(datacube.data, data)
+
+
+# Reset on datacube replacement ------------------------------------------------
+
+
+class _DatacubeChangedSignal:
+    """Minimal stand-in for a pyqtSignal: synchronous, like a direct connection."""
+
+    def __init__(self):
+        self._slots = []
+
+    def connect(self, slot):
+        self._slots.append(slot)
+
+    def disconnect(self, slot):
+        if slot not in self._slots:
+            raise TypeError("slot is not connected")
+        self._slots.remove(slot)
+
+    def emit(self):
+        for slot in list(self._slots):
+            slot()
+
+
+class _SignalAPI(_API):
+    """1.6-like broker: set_datacube swaps the cube and emits signal_datacube_changed."""
+
+    def __init__(self, data):
+        super().__init__(data)
+        self.signal_datacube_changed = _DatacubeChangedSignal()
+
+    def set_datacube(self, datacube, refresh=True):
+        super().set_datacube(datacube, refresh)
+        self.datacube = datacube
+        if refresh:
+            self.signal_datacube_changed.emit()
+
+
+class _Menu:
+    def addAction(self, _action):
+        pass
+
+
+def _plugin_with_signal(module, data):
+    api = _SignalAPI(data)
+    plugin = module.TransformPlugin(api, _Menu())
+    return plugin, api
+
+
+def _dirty_state(module, plugin, monkeypatch):
+    """Permute through the plugin itself and store a checkpoint."""
+    monkeypatch.setattr(
+        module,
+        "AxisPermutationDialog",
+        lambda *_args: _Dialog([1, 0, 2, 3], module.QDialog.Accepted),
+    )
+    plugin.set_axis_permutation()
+    plugin.flip_settings = {"flipud": True, "fliplr": False, "transpose": False}
+    plugin.create_checkpoint("before")
+
+
+def test_host_datacube_replacement_resets_transform_state(monkeypatch):
+    module = _load_transform_module(monkeypatch)
+    plugin, api = _plugin_with_signal(module, np.zeros((2, 3, 4, 5)))
+    _dirty_state(module, plugin, monkeypatch)
+
+    # The host (File > Open, another plugin, ...) swaps in a different dataset.
+    api.set_datacube(_Datacube(np.ones((3, 3, 4, 4))))
+
+    assert plugin.current_permutation == list(module.DEFAULT_PERMUTATION)
+    assert plugin.flip_settings == dict(module.DEFAULT_FLIP_SETTINGS)
+    assert plugin.checkpoints == []
+    # checkpoint ids restart for the new dataset
+    assert plugin.create_checkpoint().checkpoint_id == 1
+
+
+def test_own_datacube_swaps_keep_transform_state(monkeypatch):
+    module = _load_transform_module(monkeypatch)
+    data = np.arange(2 * 3 * 4 * 5).reshape(2, 3, 4, 5)
+    plugin, api = _plugin_with_signal(module, data.copy())
+    _dirty_state(module, plugin, monkeypatch)
+
+    # Every plugin action swaps the datacube through set_datacube, which emits.
+    monkeypatch.setattr(
+        module,
+        "DiffractionFlipsDialog",
+        lambda *_args: _Dialog(
+            {"flipud": False, "fliplr": True, "transpose": False}, module.QDialog.Accepted
+        ),
+    )
+    plugin.set_diffraction_flips()
+    monkeypatch.setattr(
+        module,
+        "TransformDatacubeDialog",
+        lambda *_args: _TransformDialog(_identity_operations(), module.QDialog.Accepted),
+    )
+    plugin.transform_datacube()
+
+    assert len(api.set_datacube_calls) == 3
+    assert plugin.current_permutation == [1, 0, 2, 3]
+    assert plugin.flip_settings == {"flipud": False, "fliplr": True, "transpose": False}
+    assert [c.name for c in plugin.checkpoints] == ["before"]
+    assert plugin._self_replaced is False
+
+
+def test_checkpoint_restore_does_not_drop_checkpoints(monkeypatch):
+    module = _load_transform_module(monkeypatch)
+    plugin, api = _plugin_with_signal(module, np.zeros((2, 3, 4, 5)))
+    _dirty_state(module, plugin, monkeypatch)
+
+    plugin.restore_checkpoint(plugin.checkpoints[0].checkpoint_id)
+
+    assert [c.name for c in plugin.checkpoints] == ["before"]
+
+
+def test_failed_own_swap_does_not_block_later_resets(monkeypatch):
+    module = _load_transform_module(monkeypatch)
+    plugin, api = _plugin_with_signal(module, np.zeros((2, 3, 4, 5)))
+    _dirty_state(module, plugin, monkeypatch)
+
+    working_set_datacube = api.set_datacube
+
+    def _rejecting_set_datacube(datacube, refresh=True):
+        raise RuntimeError("host rejected the datacube")
+
+    api.set_datacube = _rejecting_set_datacube
+    with pytest.raises(RuntimeError):
+        plugin._set_transformed_datacube()
+    assert plugin._self_replaced is False
+
+    # A later host-side replacement must still reset the state.
+    api.set_datacube = working_set_datacube
+    api.set_datacube(_Datacube(np.ones((3, 3, 4, 4))))
+    assert plugin.checkpoints == []
+
+
+def test_close_disconnects_datacube_changed(monkeypatch):
+    module = _load_transform_module(monkeypatch)
+    plugin, api = _plugin_with_signal(module, np.zeros((2, 3, 4, 5)))
+    _dirty_state(module, plugin, monkeypatch)
+
+    plugin.close()
+    api.signal_datacube_changed.emit()
+
+    assert [c.name for c in plugin.checkpoints] == ["before"]
+    plugin.close()  # unloading twice is harmless
